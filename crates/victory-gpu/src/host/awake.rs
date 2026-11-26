@@ -122,11 +122,44 @@ pub(crate) fn start(device: &ID3D12Device, wanted: impl Fn() -> bool + Send + 's
 
 fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> windows::core::Result<()> {
     let code = super::compile(COUNT, windows::core::s!("main"), windows::core::s!("cs_5_1"))?;
-    // SAFETY: plain object creation; the code lives through the calls, the
-    // root signature is inside it. Two closed lists, sent in turn, whose
-    // objects live until what was sent last has run.
+    // Wine's d3dcompiler leaves the `RTS0` part out of the compiled shader;
+    // the host gets the root signature `RS` describes (`UAV(u0)`).
+    let param = D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                ShaderRegister: 0,
+                RegisterSpace: 0,
+                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let root_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: 1,
+                pParameters: &param,
+                NumStaticSamplers: 0,
+                pStaticSamplers: std::ptr::null(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+            },
+        },
+    };
+    // SAFETY: plain object creation; the code lives through the calls. Two
+    // closed lists, sent in turn, whose objects live until what was sent
+    // last has run.
     unsafe {
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
+        let mut root_blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+        let mut root_error: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+        D3D12SerializeVersionedRootSignature(&root_desc, &mut root_blob, Some(&mut root_error))?;
+        let root_blob = root_blob.ok_or_else(windows::core::Error::empty)?;
+        let root_bytes = std::slice::from_raw_parts(
+            root_blob.GetBufferPointer().cast::<u8>(),
+            root_blob.GetBufferSize(),
+        );
+        let root: ID3D12RootSignature = crate::root::create_root_signature(device, root_bytes, "awake")?;
         let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE {

@@ -27,6 +27,56 @@ const ROOT_SIGNATURE_IIDS: [Iid; 3] = [
 
 const CONSOLE_FLAGS: u32 = 0xff00_0000;
 
+/// Every `CreateRootSignature` goes through here: a host that refuses the
+/// blob (vkd3d-proton) leaves the bytes and the reason in `<temp>\rootdumps`.
+#[cfg(windows)]
+pub(crate) fn create_root_signature(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    bytes: &[u8],
+    site: &str,
+) -> windows::core::Result<windows::Win32::Graphics::Direct3D12::ID3D12RootSignature> {
+    // SAFETY: plain object creation from live bytes.
+    let made = unsafe { device.CreateRootSignature(0, bytes) };
+    if let Err(ref why) = made {
+        let dir = std::env::temp_dir().join("rootdumps");
+        let _ = std::fs::create_dir_all(&dir);
+        let digest = blake3::hash(bytes).to_hex();
+        let stem = format!("{site}-{}-{}", &digest[..12], bytes.len());
+        let _ = std::fs::write(dir.join(format!("{stem}.bin")), bytes);
+        let _ = std::fs::write(dir.join(format!("{stem}.err")), format!("{why:?}"));
+        tracing::warn!(site, error = %why, "root signature refused");
+    }
+    made
+}
+
+/// The serialized root signature inside a compiled shader container (`DXBC`
+/// or `DXIL`): the `RTS0` part. Windows' runtime reads it out of the shader
+/// blob handed to `CreateRootSignature`; a host that refuses that (vkd3d-proton)
+/// wants the part alone.
+pub(crate) fn embedded(blob: &[u8]) -> Option<&[u8]> {
+    if blob.len() < 32 || &blob[0..4] != b"DXBC" {
+        return None;
+    }
+    let count = u32::from_le_bytes(blob[28..32].try_into().ok()?) as usize;
+    if count == 0 || count > 64 || blob.len() < 32 + count * 4 {
+        return None;
+    }
+    for i in 0..count {
+        let off = u32::from_le_bytes(blob[32 + i * 4..36 + i * 4].try_into().ok()?) as usize;
+        if off.checked_add(8)? > blob.len() {
+            continue;
+        }
+        if &blob[off..off + 4] == b"RTS0" {
+            let size = u32::from_le_bytes(blob[off + 4..off + 8].try_into().ok()?) as usize;
+            let start = off + 8;
+            if start.checked_add(size)? <= blob.len() {
+                return Some(&blob[start..start + size]);
+            }
+        }
+    }
+    None
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Desc {

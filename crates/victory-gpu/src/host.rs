@@ -1436,7 +1436,8 @@ impl PlanePass {
         // SAFETY: the root signature is inside the pixel shader; the
         // description points at live data and never releases its pointer.
         unsafe {
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, &ps[..])?;
+            let root_bytes = crate::root::embedded(&ps).unwrap_or(&ps[..]);
+            let root: ID3D12RootSignature = crate::root::create_root_signature(device, root_bytes, "plane")?;
             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 VS: code(&vs[..]),
@@ -4207,7 +4208,8 @@ impl Host {
         // shader.
         unsafe {
             let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
+            let root_bytes = crate::root::embedded(bytes).unwrap_or(bytes);
+            let root: ID3D12RootSignature = crate::root::create_root_signature(&self.device, root_bytes, "compare")?;
             let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE {

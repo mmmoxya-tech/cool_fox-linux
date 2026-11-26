@@ -86,7 +86,8 @@ fn pass(host: &Host) -> Option<&'static Pass> {
         // SAFETY: the code lives through the calls; the root signature is
         // inside it.
         unsafe {
-            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
+            let root_bytes = crate::root::embedded(&code).unwrap_or(&code[..]);
+            let root: ID3D12RootSignature = crate::root::create_root_signature(&host.device, root_bytes, "send").ok()?;
             let pso: ID3D12PipelineState = host
                 .device
                 .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
