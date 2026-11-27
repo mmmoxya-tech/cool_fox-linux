@@ -4180,10 +4180,11 @@ impl Host {
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
         let mut code: Option<ID3DBlob> = None;
+        let mut error: Option<ID3DBlob> = None;
         // SAFETY: the source and names live through the call; the out
         // pointer is ours.
         unsafe {
-            D3DCompile(
+            if let Err(e) = D3DCompile(
                 CARD_COMPARE.as_ptr().cast(),
                 CARD_COMPARE.len(),
                 windows::core::s!("card compare"),
@@ -4194,15 +4195,28 @@ impl Host {
                 0,
                 0,
                 &mut code,
-                None,
-            )?;
+                Some(&mut error),
+            ) {
+                if let Some(error) = error {
+                    let text = std::slice::from_raw_parts(
+                        error.GetBufferPointer().cast::<u8>(),
+                        error.GetBufferSize(),
+                    );
+                    tracing::warn!("card compare: {}", String::from_utf8_lossy(text));
+                }
+                tracing::warn!(error = %e, "card compare did not compile");
+                return Err(e);
+            }
         }
         let code = code.ok_or_else(windows::core::Error::empty)?;
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission.
         const RESULTS: u64 = 1 << 20;
-        let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
+        let Some((differs, data)) = self.shared_buffer(RESULTS) else {
+            tracing::warn!("card compare: no shared buffer");
+            return Err(windows::core::Error::empty());
+        };
         name(&differs, || "card compare results".into());
         // SAFETY: the blob's own bytes; the root signature is inside the
         // shader.
@@ -4217,6 +4231,9 @@ impl Host {
                     BytecodeLength: bytes.len(),
                 },
                 ..Default::default()
+            }).map_err(|e| {
+                tracing::warn!(error = %e, "card compare pipeline not made");
+                e
             })?;
             #[cfg(feature = "diagnostics")]
             name(&pso, || crate::replay::play::COMPARE.into());

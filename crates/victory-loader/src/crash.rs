@@ -619,6 +619,10 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
+    #[cfg(windows)]
+    if what == "unhandled exception" {
+        service_probe(at);
+    }
     if to_file {
         let said = title_output();
         eprint!("{said}");
@@ -703,6 +707,169 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
 /// `module+rva`, or the bare address.
 pub fn locate(address: usize) -> String {
     module_of(address).unwrap_or_else(|| format!("{address:#x}"))
+}
+
+/// `VICTORY_SERVICE_PROBE=1`: at a crash in the title image, follow the
+/// title's service singleton (`image + 0x7f00510`): the two registries at
+/// `+0x2a0`/`+0x2a8`/`+0x2b0` and each object's vtable, so the module behind
+/// a refused service query can be named from the entries.
+#[cfg(windows)]
+fn service_probe(at: usize) {
+    use windows_sys::Win32::System::Memory::{
+        MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+        PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
+    };
+    if std::env::var_os("VICTORY_SERVICE_PROBE").is_none() {
+        return;
+    }
+    let Some((base, name)) = module_base(at) else {
+        return;
+    };
+    if !name.starts_with("victory-image") {
+        return;
+    }
+    // SAFETY: reads only committed, readable pages of this process.
+    let read = |addr: usize| -> Option<usize> {
+        if addr < 0x10000 {
+            return None;
+        }
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let n = unsafe { VirtualQuery(addr as *const _, &mut info, size_of_val(&info)) };
+        if n == 0 || (info.Protect & 0x100) != 0 {
+            return None;
+        }
+        let ok = matches!(
+            info.Protect & 0xff,
+            PAGE_READONLY
+                | PAGE_READWRITE
+                | PAGE_WRITECOPY
+                | PAGE_EXECUTE_READ
+                | PAGE_EXECUTE_READWRITE
+                | PAGE_EXECUTE_WRITECOPY
+        );
+        let end = info.BaseAddress as usize + info.RegionSize;
+        if !ok || addr.checked_add(8)? > end {
+            return None;
+        }
+        Some(unsafe { (addr as *const usize).read_unaligned() })
+    };
+    println!("VIctory: service probe (image {name} base {base:#x})");
+    let Some(singleton) = read(base + 0x7f00510) else {
+        println!("VIctory:   no service singleton");
+        return;
+    };
+    println!("VIctory:   singleton {singleton:#x}");
+    for field in [0usize, 0x2a0, 0x2a8, 0x2b0] {
+        let obj = if field == 0 {
+            singleton
+        } else {
+            match read(singleton + field) {
+                Some(v) => v,
+                None => {
+                    println!("VIctory:   +{field:#x}: unreadable");
+                    continue;
+                }
+            }
+        };
+        let vt = read(obj).unwrap_or(0);
+        print!("VIctory:   +{field:#x}: object {obj:#x} vtable {vt:#x}");
+        if vt != 0 {
+            for i in 0..8 {
+                match read(vt + 8 * i) {
+                    Some(0) | None => break,
+                    Some(e) => print!(" {}", locate(e)),
+                }
+            }
+        }
+        println!();
+    }
+    let ctx = |rva: usize| read(base + rva).map(|v| v as u32).unwrap_or(0);
+    println!(
+        "VIctory:   contexts {:#x} {:#x}",
+        ctx(0x63011dc),
+        ctx(0x63011e0)
+    );
+    // The state machine and the hash table behind the refused check.
+    let hexdump = |name: &str, addr: usize| {
+        print!("VIctory:   {name} @ {addr:#x}:");
+        if addr == 0 {
+            println!(" null");
+            return;
+        }
+        for i in 0..12 {
+            match read(addr + 8 * i) {
+                Some(v) => print!(" {v:016x}"),
+                None => {
+                    print!(" ?");
+                }
+            }
+        }
+        println!();
+    };
+    let a0 = read(singleton + 0x2a0).unwrap_or(0);
+    let a8 = read(singleton + 0x2a8).unwrap_or(0);
+    let b0 = read(singleton + 0x2b0).unwrap_or(0);
+    hexdump("obj2a0", a0);
+    hexdump("obj2a8", a8);
+    hexdump("obj2b0", b0);
+    if b0 != 0 {
+        if let (Some(count), Some(table)) = (
+            read(b0 + 0x30).map(|v| v as u32),
+            read(b0 + 0x38),
+        ) {
+            let cap = count.min(8192) as usize;
+            println!("VIctory:   map count {count} base {table:#x}");
+            let mut keys = Vec::new();
+            'outer: for bucket in 0..cap {
+                let at = table + bucket * 0x110;
+                for entry in 0..16 {
+                    let Some(v) = read(at + 0x10 + entry * 0x10) else {
+                        break 'outer;
+                    };
+                    let key = v as u32;
+                    if key != 0 && key != 0xffff_ffff {
+                        keys.push(key);
+                        if keys.len() >= 384 {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            print!("VIctory:   keys:");
+            for key in &keys {
+                print!(" {key:08x}");
+            }
+            println!(" ({} found)", keys.len());
+            println!(
+                "VIctory:   wanted c1fa30c2:{} 02e801f9:{}",
+                keys.contains(&0xc1fa30c2),
+                keys.contains(&0x02e801f9)
+            );
+        }
+    }
+}
+
+/// The base and file name of the module containing `address`.
+#[cfg(windows)]
+fn module_base(address: usize) -> Option<(usize, String)> {
+    let mut module: HMODULE = std::ptr::null_mut();
+    // SAFETY: looks up the module containing `address`; no reference taken.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            address as *const u16,
+            &mut module,
+        )
+    };
+    if found == 0 {
+        return None;
+    }
+    let mut path = [0u16; 260];
+    // SAFETY: `module` is a loaded module; the buffer length is passed.
+    let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
+    let path = String::from_utf16_lossy(&path[..len as usize]);
+    let name = path.rsplit('\\').next().unwrap_or(&path).to_owned();
+    Some((module as usize, name))
 }
 
 fn module_of(address: usize) -> Option<String> {

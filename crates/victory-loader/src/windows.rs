@@ -425,3 +425,42 @@ impl LoadedImage {
         unsafe { FreeLibrary(self.module) };
     }
 }
+
+/// Debugging aid: `VICTORY_MAP_PATCH=<rva>:<byte>,...` (hex) writes the byte
+/// at each title+rva once, after the image is mapped and before it runs, so
+/// a faulting check the title would otherwise take can be stepped around
+/// without touching the cached image (which is rebuilt on every run).
+#[cfg(windows)]
+pub fn apply_map_patches(base: usize, size: usize) {
+    use windows_sys::Win32::System::Memory::PAGE_EXECUTE_READWRITE;
+
+    let Ok(list) = std::env::var("VICTORY_MAP_PATCH") else {
+        return;
+    };
+    let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+    for pair in list.split(',') {
+        let Some((rva, byte)) = pair.split_once(':') else {
+            continue;
+        };
+        let (Some(rva), Some(byte)) = (hex(rva), hex(byte)) else {
+            continue;
+        };
+        let Ok(byte) = u8::try_from(byte) else {
+            continue;
+        };
+        if rva >= size {
+            continue;
+        }
+        let address = (base + rva) as *mut u8;
+        // SAFETY: the byte lies inside the mapped image; the page is made
+        // writable for the write and put back as it was.
+        unsafe {
+            let mut old = 0u32;
+            if VirtualProtect(address.cast(), 1, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
+                address.write_volatile(byte);
+                let mut ignored = 0u32;
+                let _ = VirtualProtect(address.cast(), 1, old, &mut ignored);
+            }
+        }
+    }
+}
