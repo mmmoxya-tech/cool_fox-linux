@@ -147,6 +147,13 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     }
     let kept = name.clone();
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if std::env::var_os("VICTORY_DSTORAGE_STACKS").is_some() {
+        // The dump cannot see the thread that asks for it; the opener is
+        // caught from a thread of our own right away, before it leaves the
+        // mount code.
+        std::thread::spawn(victory_loader::dump_stacks);
+    }
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());

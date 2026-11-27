@@ -464,3 +464,124 @@ pub fn apply_map_patches(base: usize, size: usize) {
         }
     }
 }
+
+/// Debugging aid: `VICTORY_REGISTRY_WATCH=1` prints, every 100 ms, each hash
+/// key newly appearing in the title's state registry (singleton at
+/// image+0x7f00510, map on `*(singleton+0x2b0)`; keys in 16-byte entries of
+/// 0x110-byte buckets), to line registrations up with the init log.
+#[cfg(windows)]
+pub fn watch_registry(base: usize) {
+    use windows_sys::Win32::System::Memory::{
+        MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+        PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
+    };
+
+    let watch = std::env::var_os("VICTORY_REGISTRY_WATCH").is_some();
+    let seed = std::env::var_os("VICTORY_REGISTRY_SEED").is_some();
+    if !watch && !seed {
+        return;
+    }
+    // SAFETY: reads only committed, readable pages of this process.
+    fn read(addr: usize) -> Option<usize> {
+        if addr < 0x10000 {
+            return None;
+        }
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let n = unsafe { VirtualQuery(addr as *const _, &mut info, size_of_val(&info)) };
+        if n == 0 || (info.Protect & 0x100) != 0 {
+            return None;
+        }
+        let ok = matches!(
+            info.Protect & 0xff,
+            PAGE_READONLY
+                | PAGE_READWRITE
+                | PAGE_WRITECOPY
+                | PAGE_EXECUTE_READ
+                | PAGE_EXECUTE_READWRITE
+                | PAGE_EXECUTE_WRITECOPY
+        );
+        let end = info.BaseAddress as usize + info.RegionSize;
+        if !ok || addr.checked_add(8)? > end {
+            return None;
+        }
+        Some(unsafe { (addr as *const usize).read_unaligned() })
+    }
+    std::thread::spawn(move || {
+        let mut seen = std::collections::BTreeSet::new();
+        let start = std::time::Instant::now();
+        let mut seed_tried = false;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            if seed && !seed_tried && start.elapsed().as_millis() > 1200 {
+                seed_tried = true;
+                // The event registry's global table (capacity at
+                // image+0x983c0c8, base at image+0x983c0d0) is never made
+                // when the registering side stays away; install a zeroed
+                // one so lookups stop reading a null base.
+                let count_slot = base + 0x983c0c8;
+                let base_slot = base + 0x983c0d0;
+                let held = read(base_slot).unwrap_or(0);
+                let count = read(count_slot).map(|v| v as u32).unwrap_or(0);
+                if held == 0 && count == 0 {
+                    use windows_sys::Win32::System::Memory::{
+                        MEM_COMMIT, MEM_RESERVE, VirtualAlloc,
+                    };
+                    let bytes = 32 * 0x190;
+                    // SAFETY: a fresh zeroed allocation; the globals are
+                    // written under an explicit protection change.
+                    let table = unsafe {
+                        VirtualAlloc(std::ptr::null(), bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+                    };
+                    if !table.is_null() {
+                        unsafe {
+                            let mut old = 0u32;
+                            VirtualProtect(base_slot as *const _, 8, PAGE_READWRITE, &mut old);
+                            (count_slot as *mut u32).write_volatile(32);
+                            (base_slot as *mut usize).write_volatile(table as usize);
+                        }
+                        println!("registry seed: zeroed table at {table:p} (32 buckets)");
+                    }
+                }
+            }
+            let Some(singleton) = read(base + 0x7f00510) else {
+                continue;
+            };
+            if singleton == 0 {
+                continue;
+            }
+            let Some(map) = read(singleton + 0x2b0) else {
+                continue;
+            };
+            if map == 0 {
+                continue;
+            }
+            let (Some(count), Some(table)) = (read(map + 0x30).map(|v| v as u32), read(map + 0x38))
+            else {
+                continue;
+            };
+            if table == 0 {
+                continue;
+            }
+            let buckets = (count as usize).clamp(1, 64);
+            'buckets: for bucket in 0..buckets {
+                for entry in 0..16 {
+                    let Some(v) = read(table + bucket * 0x110 + 0x10 + entry * 0x10) else {
+                        break 'buckets;
+                    };
+                    let key = v as u32;
+                    if key != 0 && key != 0xffff_ffff && seen.insert(key) {
+                        println!(
+                            "registry watch: key {key:08x} at {}ms (buckets {count})",
+                            start.elapsed().as_millis()
+                        );
+                        if seen.len() <= 6 {
+                            // Dump right away: the registering thread is still
+                            // in the code that made the entry.
+                            std::thread::spawn(crate::stacks::dump_stacks);
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
