@@ -2,11 +2,13 @@
 
 ## Verified on 8 GB VRAM
 
-**8 GB VRAM is verified to run the game successfully.** Tested on Windows 11
-with an RTX 4060 8 GB and 16 GB RAM, using the Series S profile, DLSS
-Performance and FSR3 2x frame generation. The prologue cell scene sustained
-about **20–22 rendered fps / 40+ displayed fps**, with roughly **6.2 GB of
-8.2 GB VRAM** in use.
+**8 GB VRAM is verified to run the game successfully.** Tested on Windows 10 Pro
+22H2 (build 19045) with an Intel Core i5-12400F, an RTX 4060 8 GB and 16 GB RAM,
+using the Series S profile, DLSS Performance and FSR3 2x frame generation. The
+prologue cell scene sustained about **20–22 rendered fps / 40+ displayed fps**,
+with roughly **6.2 GB of 8.2 GB VRAM** in use. A low-end test session ran
+continuously for **6 hours 40 minutes** and ended normally, with no crash, TDR or
+Windows Error Reporting event.
 
 The verified low-VRAM settings are `VICTORY_CARD_BUFFERS_MB=1536`,
 `VICTORY_TEXTURE_BUDGET_MB=4096`, `VICTORY_CARD_ROOM_FOR_TARGETS_MB=2048`,
@@ -18,12 +20,12 @@ Download and extract the Windows x64 ZIP from the [releases](https://github.com/
 
 ```powershell
 $env:VICTORY_GAME_DIR = 'D:\Games\MyDump'
-.\Play-VIctory.cmd pareto-residency
+.\Play-LowEnd.cmd
 ```
 
-The launcher selects Series S and the RTX-tested residency settings. It builds its shader cache locally under `%LOCALAPPDATA%\VIctory\cache-pareto`. Set `VICTORY_CACHE_DIR` to reuse an existing cache outside the checkout. Windows x64, an AVX2 CPU, and a Direct3D 12 GPU with shader model 6.6 and mesh shader support are required.
+The release launcher selects Series S, DLSS Performance, FSR3 2x frame generation and the RTX-tested 8 GB residency settings. It builds its shader cache locally under `%LOCALAPPDATA%\VIctory\cache-lowend`. Set `VICTORY_CACHE_DIR` to reuse an existing cache outside the checkout. Windows x64, an AVX2 CPU, and a Direct3D 12 GPU with shader model 6.6 and mesh shader support are required.
 
-To build from this checkout, install the pinned Rust toolchain and the MSVC C++ build tools with a Windows SDK, then run `cargo build --release --locked -p victory`. The same launcher finds `target\release\victory.exe`. The sections below describe the upstream AMD fork and its separate launcher.
+To build from this checkout, install the pinned Rust toolchain and the MSVC C++ build tools with a Windows SDK, then run `cargo build --release --locked -p victory`. The checkout launcher is `.\Play-VIctory.cmd pareto-residency`. The sections below describe the upstream AMD fork and its separate launcher.
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
 that runs an Xbox Series title natively on Windows from files the user supplies.
