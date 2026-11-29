@@ -1,8 +1,20 @@
 # VIctory on an RX 7900 XTX
 
+## Verified on 8 GB VRAM
+
+**8 GB VRAM is verified to run the game successfully.** Tested on Windows 11
+with an RTX 4060 8 GB and 16 GB RAM, using the Series S profile, DLSS
+Performance and FSR3 2x frame generation. The prologue cell scene sustained
+about **20–22 rendered fps / 40+ displayed fps**, with roughly **6.2 GB of
+8.2 GB VRAM** in use.
+
+The verified low-VRAM settings are `VICTORY_CARD_BUFFERS_MB=1536`,
+`VICTORY_TEXTURE_BUDGET_MB=4096`, `VICTORY_CARD_ROOM_FOR_TARGETS_MB=2048`,
+and `VICTORY_TEXTURE_STAGE_MB=128`.
+
 ## Run the codec_d Windows build
 
-Download and extract the Windows x64 ZIP from the [private releases](https://github.com/codec-d/cool_fox/releases/latest). Open PowerShell in the extracted folder and point the launcher at your own complete Xbox dump.
+Download and extract the Windows x64 ZIP from the [releases](https://github.com/mmmoxya-tech/moxya_gta6/releases/latest). Open PowerShell in the extracted folder and point the launcher at your own complete Xbox dump.
 
 ```powershell
 $env:VICTORY_GAME_DIR = 'D:\Games\MyDump'
@@ -56,8 +68,8 @@ model 6.6 and mesh shaders, Rust (the toolchain is pinned), the MSVC build
 tools, and your own dump of the title.
 
 ```powershell
-git clone https://github.com/avatarmanz/VIctory-7900XTX
-cd VIctory-7900XTX
+git clone https://github.com/mmmoxya-tech/moxya_gta6
+cd moxya_gta6
 copy victory.example.toml victory.toml      # then set your paths, outside this folder
 cargo build --locked --profile diag -p victory --features diagnostics
 scripts\play.ps1 -Exe <path of your copy's executable>
