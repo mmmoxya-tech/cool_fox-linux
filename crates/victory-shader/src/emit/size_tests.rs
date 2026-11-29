@@ -264,8 +264,46 @@ fn a_counter_texture_is_set_by_a_store_of_one_channel() {
     }
     // Sixteen bits of a number only the card knows may be signed.
     assert!(program([0xF020_1108, 0x8002_0300], 0x7E06_0302).is_err()); // v3 = v2
-    // A store of two channels says nothing about the view.
-    assert!(program([0xF020_1308, 0x0002_0300], 0x7E06_0289).is_err());
+    // A store of two channels writes those channels.
+    assert!(program([0xF020_1308, 0x0002_0300], 0x7E06_0289).is_ok());
+}
+
+/// A partial image store leaves the channels outside its mask untouched.
+#[test]
+fn a_partial_texture_store_preserves_unwritten_channels() {
+    let words = [
+        TABLE,
+        &[
+            0xF40C_0201,
+            0xFA00_0000, // s[8:15] = texture descriptor at table entry 0
+            0x7E00_0280, // v0 = 0
+            0x7E02_0280, // v1 = 0
+            0x7E06_02FF, // v3 = 1.25
+            1.25f32.to_bits(),
+            0x7E08_02FF, // v4 = 2.5
+            2.5f32.to_bits(),
+            0x7E0A_02FF, // v5 = 7.0, outside the mask
+            7.0f32.to_bits(),
+            0xF020_1308, // image_store v[3:6], v[0:1], s[8:15] dmask:0x3 2D
+            0x0002_0300,
+        ],
+        STORE,
+    ]
+    .concat();
+    let shader = build(&words, (8, 0)).expect("translates");
+    let texel = [[0.0; 4]; 1];
+    let views = [
+        View::TextureUav(1, 1),
+        View::Texture(1, 1, &texel),
+        View::RawUav(2),
+    ];
+    for (label, got) in run(&shader, &views) {
+        assert_eq!(
+            got.iter().map(|&w| f32::from_bits(w)).collect::<Vec<_>>(),
+            [1.25, 2.5, 0.0, 0.0],
+            "{label}"
+        );
+    }
 }
 
 /// A load past the wave's cache (GLC) of a buffer other groups write: its

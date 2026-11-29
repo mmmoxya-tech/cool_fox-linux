@@ -114,7 +114,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         || !crate::pool::fresh(&copy.texture)
         || super::host_wrote(resource as usize)
-        || crate::resource::alias_of(resource).is_some()
+        || crate::resource::is_aliased(resource)
     {
         return turned_down();
     }
@@ -253,10 +253,14 @@ impl Worker {
                 }
             }
             value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
-            }
-            finish(jobs);
+            let copied = match self.copy(&jobs, value) {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(error = %e, "uploads ahead did not run");
+                    false
+                }
+            };
+            finish(jobs, copied);
         }
     }
 
@@ -308,34 +312,42 @@ impl Job {
     }
 }
 
-/// The jobs' copies have run.
-fn finish(jobs: Vec<Arc<Job>>) {
+/// The jobs' copies have run, or failed and must stay dirty for a retry.
+fn finish(jobs: Vec<Arc<Job>>, copied: bool) {
     for job in &jobs {
-        job.staging.uploaded.store(true, Relaxed);
-        job.staging.dirty.store(false, Relaxed);
-        job.staging.note_held();
-        job.copy.ahead.store(DONE, Relaxed);
+        if copied {
+            job.staging.uploaded.store(true, Relaxed);
+            job.staging.dirty.store(false, Relaxed);
+            job.staging.note_held();
+            job.copy.ahead.store(DONE, Relaxed);
+        } else {
+            job.staging.uploaded.store(false, Relaxed);
+            job.staging.dirty.store(true, Relaxed);
+            job.copy.ahead.store(NONE, Relaxed);
+        }
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
-    for job in &jobs {
-        let us = job.asked.elapsed().as_micros() as u64;
-        let n = STATS[0].fetch_add(1, Relaxed) + 1;
-        let bytes = STATS[1].fetch_add(job.staging.read as u64, Relaxed) + job.staging.read as u64;
-        let all = STATS[2].fetch_add(us, Relaxed) + us;
-        let most = STATS[3].fetch_max(us, Relaxed).max(us);
-        if n == 1 || n.is_multiple_of(5000) {
-            tracing::info!(
-                "textures uploaded ahead of the lists (VICTORY_UPLOAD_AHEAD=1), since the start: {n}, {} MB, {:.1} ms from the asking until they were there, the longest {:.0}; {} turned down, {} waited for by lists",
-                bytes >> 20,
-                all as f64 / n as f64 / 1e3,
-                most as f64 / 1e3,
-                STATS[4].load(Relaxed),
-                STATS[5].load(Relaxed)
-            );
-        }
-        let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
-        for f in then.into_iter().flatten() {
-            f();
+    if copied {
+        for job in &jobs {
+            let us = job.asked.elapsed().as_micros() as u64;
+            let n = STATS[0].fetch_add(1, Relaxed) + 1;
+            let bytes = STATS[1].fetch_add(job.staging.read as u64, Relaxed) + job.staging.read as u64;
+            let all = STATS[2].fetch_add(us, Relaxed) + us;
+            let most = STATS[3].fetch_max(us, Relaxed).max(us);
+            if n == 1 || n.is_multiple_of(5000) {
+                tracing::info!(
+                    "textures uploaded ahead of the lists (VICTORY_UPLOAD_AHEAD=1), since the start: {n}, {} MB, {:.1} ms from the asking until they were there, the longest {:.0}; {} turned down, {} waited for by lists",
+                    bytes >> 20,
+                    all as f64 / n as f64 / 1e3,
+                    most as f64 / 1e3,
+                    STATS[4].load(Relaxed),
+                    STATS[5].load(Relaxed)
+                );
+            }
+            let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
+            for f in then.into_iter().flatten() {
+                f();
+            }
         }
     }
     // Remove from `ON_THEIR_WAY` only after `job.then` callbacks have queued
@@ -442,6 +454,31 @@ mod tests {
             assert!(seen == expected.as_slice(), "level 0's blocks");
             back.Unmap(0, None);
         }
+    }
+
+    #[test]
+    fn a_failed_ahead_upload_stays_dirty_for_a_retry() {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let Some(_host) = crate::host::host() else { return };
+        let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays for the test.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes(at, 0x5a, whole) };
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        crate::resource::want_level(texture, 0);
+        let copy = crate::resource::host_copy(texture).unwrap();
+        if !crate::pool::fresh(&copy.texture) {
+            return;
+        }
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
+        let staging = job.staging.clone();
+        finish(vec![job], false);
+        assert!(!there(texture));
+        assert_eq!(copy.ahead.load(Ordering::Relaxed), NONE);
+        assert!(staging.dirty.load(Ordering::Relaxed));
     }
 
     #[test]

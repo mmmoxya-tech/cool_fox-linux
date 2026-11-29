@@ -99,6 +99,10 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// Console address of the bound view heap's first descriptor, low 32 bits.
+pub const USER_VIEW_HEAP_START: u32 = 0x108;
+/// Console address of the bound sampler heap's first descriptor, low 32 bits.
+pub const USER_SAMPLER_HEAP_START: u32 = 0x109;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

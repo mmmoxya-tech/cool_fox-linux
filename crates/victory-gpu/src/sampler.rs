@@ -3,6 +3,8 @@
 //! fields. (Immediate samplers in shader code come decoded with the
 //! translation.)
 
+use std::sync::OnceLock;
+
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// The fields both forms share.
@@ -27,7 +29,7 @@ struct Fields {
 }
 
 impl Fields {
-    fn host(&self) -> D3D12_SAMPLER_DESC {
+    fn host(self, aniso_point_mip_supported: bool) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
         let aniso = self.mag >= 2 || self.min >= 2;
         // The console compares when the instruction says so, with the
@@ -43,7 +45,9 @@ impl Fields {
             _ => u32::from(compares),
         };
         let filter = if aniso {
-            0x55
+            // Point mips stay point where the card supports them. The
+            // fallback is the same one the translated static samplers use.
+            0x54 | u32::from(self.mip == 2 || !aniso_point_mip_supported)
         } else {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
         };
@@ -99,11 +103,41 @@ fn finite_lod(value: f32, fallback: f32) -> f32 {
     }
 }
 
+/// Whether the device accepts anisotropic filtering with point mips.
+pub(crate) fn aniso_point_mip_supported(device: &ID3D12Device) -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+        // SAFETY: the feature query writes the structure of the given size.
+        // Older runtimes may not recognize OPTIONS19; that means no support.
+        unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS19,
+                (&raw mut options).cast(),
+                std::mem::size_of_val(&options) as u32,
+            )
+        }
+        .is_ok()
+            && options.AnisoFilterWithPointMipSupported.as_bool()
+    })
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
 /// and threshold, comparison, border color, then tuning words.
+#[cfg(test)]
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+    fields(words).host(false)
+}
+
+/// The same description with the device's optional anisotropic point-mip
+/// filtering enabled.
+pub(crate) fn console_for_device(words: &[u32; 27], device: &ID3D12Device) -> D3D12_SAMPLER_DESC {
+    fields(words).host(aniso_point_mip_supported(device))
+}
+
+fn fields(words: &[u32; 27]) -> Fields {
     let f = |i: usize| f32::from_bits(words[i]);
     Fields {
         mag: words[1],
@@ -118,7 +152,6 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
-    .host()
 }
 
 #[cfg(test)]
@@ -143,6 +176,37 @@ mod tests {
         assert_eq!(console(&w).ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
         w[16] = 1;
         assert_eq!(console(&w).Filter.0, 0x5);
+    }
+
+    #[test]
+    fn anisotropic_dynamic_samplers_preserve_point_mips() {
+        let fields = |mip, mode| Fields {
+            mag: 3,
+            min: 3,
+            mip,
+            mode,
+            address: [1, 1, 1],
+            anisotropy: 8,
+            compare: 1,
+            min_lod: 0.0,
+            max_lod: 8.0,
+            bias: 0.0,
+            border: [0.0; 4],
+        };
+        for (mode, reduction) in [(0, 0), (1, 2 << 7), (2, 3 << 7)] {
+            for mip in [0, 1, 2] {
+                let supported = fields(mip, mode).host(true);
+                let fallback = fields(mip, mode).host(false);
+                let linear_mip = mip == 2;
+                assert_eq!(
+                    supported.Filter.0,
+                    (reduction | 0x54 | u32::from(linear_mip)) as i32
+                );
+                assert_eq!(fallback.Filter.0, (reduction | 0x55) as i32);
+                assert_eq!(supported.MaxAnisotropy, 8);
+                assert_eq!(fallback.MaxAnisotropy, 8);
+            }
+        }
     }
 
     #[test]

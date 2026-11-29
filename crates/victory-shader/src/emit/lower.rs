@@ -1843,6 +1843,10 @@ impl<'a> Lower<'a> {
             let d = self.i32_of(d)?;
             off = self.s.m.bin(c, Bin::Add, off, d);
         }
+        if let Some(d) = a.dynamic2 {
+            let d = self.i32_of(d)?;
+            off = self.s.m.bin(c, Bin::Add, off, d);
+        }
         let h = if a.param == CODE {
             None
         } else {
@@ -2975,7 +2979,10 @@ impl<'a> Lower<'a> {
         let Source::Loaded { load, first } = src else {
             return None;
         };
-        let a = self.scalar.get(load).filter(|a| a.dynamic.is_none())?;
+        let a = self
+            .scalar
+            .get(load)
+            .filter(|a| a.dynamic.is_none() && a.dynamic2.is_none())?;
         Some((a.param, a.offset + 4 * u32::from(*first)))
     }
 
@@ -3039,6 +3046,7 @@ impl<'a> Lower<'a> {
                 let a = self.scalar.get(&site)?;
                 let buffer = used.dwords == 4
                     && a.dynamic.is_none()
+                    && a.dynamic2.is_none()
                     && used.table_offset_dwords == a.offset / 4
                     && matches!(used.kind, ResourceType::Srv | ResourceType::Uav)
                     && used.stride > 4
@@ -3059,7 +3067,7 @@ impl<'a> Lower<'a> {
         use super::shader::USER_VIEW_ADDRESS;
         let a = self.scalar.get(&site).copied()?;
         let rp = *self.x.native.layout.get(a.param)?;
-        if rp.root != RootType::Table || a.dynamic.is_some() || a.offset % 32 != 0 {
+        if rp.root != RootType::Table || a.dynamic.is_some() || a.dynamic2.is_some() || a.offset % 32 != 0 {
             return None;
         }
         let dword = a.offset / 4;
@@ -5651,7 +5659,10 @@ impl<'a> Lower<'a> {
             self.set(scc, Val::Bit(r));
             return Ok(());
         }
-        let wide = name.ends_with("_b64") || name.ends_with("_u64") || name.ends_with("_i64");
+        let wide = name.ends_with("_b64")
+            || name.ends_with("_u64")
+            || name.ends_with("_i64")
+            || name == "s_bitreplicate_b64_b32";
         if wide {
             let hi = dst_code.and_then(|c| inst.write(Reg::S(c + 1)));
             let nonzero = |l: &mut Self, a: V, b: V| {
@@ -5791,6 +5802,84 @@ impl<'a> Lower<'a> {
                     }
                     Ok(())
                 }
+                "s_bitset0_b64" | "s_bitset1_b64" => {
+                    let code = dst_code.ok_or("a missing operand")?;
+                    let old_lo =
+                        self.i32_of(inst.read(Reg::S(code)).ok_or("an unread operand")?)?;
+                    let old_hi =
+                        self.i32_of(inst.read(Reg::S(code + 1)).ok_or("an unread operand")?)?;
+                    let a = src32(self, 0)?;
+                    let (k31, k32, one, zero) = (
+                        self.s.m.i32(31),
+                        self.s.m.i32(32),
+                        self.s.m.i32(1),
+                        self.s.m.i32(0),
+                    );
+                    let sh = self.s.m.bin(c, Bin::And, a, k31);
+                    let bit = self.s.m.bin(c, Bin::Shl, one, sh);
+                    let hi_flag = self.s.m.bin(c, Bin::And, a, k32);
+                    let is_hi = self.s.m.cmp(c, pred::NE, hi_flag, zero);
+                    let mask_lo = self.s.m.select(c, is_hi, zero, bit);
+                    let mask_hi = self.s.m.select(c, is_hi, bit, zero);
+                    let (new_lo, new_hi) = if name == "s_bitset1_b64" {
+                        (
+                            self.s.m.bin(c, Bin::Or, old_lo, mask_lo),
+                            self.s.m.bin(c, Bin::Or, old_hi, mask_hi),
+                        )
+                    } else {
+                        let ones = self.s.m.i32(u32::MAX);
+                        let inv_lo = self.s.m.bin(c, Bin::Xor, mask_lo, ones);
+                        let inv_hi = self.s.m.bin(c, Bin::Xor, mask_hi, ones);
+                        (
+                            self.s.m.bin(c, Bin::And, old_lo, inv_lo),
+                            self.s.m.bin(c, Bin::And, old_hi, inv_hi),
+                        )
+                    };
+                    self.set(lo, Val::I32(new_lo));
+                    self.set(hi, Val::I32(new_hi));
+                    Ok(())
+                }
+                "s_brev_b64" => {
+                    let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
+                    let r_lo = self
+                        .s
+                        .op(c, "unary.i32", Attr::ReadNone, self.s.t.i32, 30, &[b]);
+                    let r_hi = self
+                        .s
+                        .op(c, "unary.i32", Attr::ReadNone, self.s.t.i32, 30, &[a]);
+                    self.set(lo, Val::I32(r_lo));
+                    self.set(hi, Val::I32(r_hi));
+                    Ok(())
+                }
+                "s_bitreplicate_b64_b32" => {
+                    let a = src32(self, 0)?;
+                    let k16 = self.s.m.i32(16);
+                    let kffff = self.s.m.i32(0x0000_FFFF);
+                    let lo_in = self.s.m.bin(c, Bin::And, a, kffff);
+                    let hi_in = self.s.m.bin(c, Bin::LShr, a, k16);
+                    let mut spread16 = |mut x: V| {
+                        for (sh, mask) in [
+                            (8u32, 0x00FF_00FFu32),
+                            (4, 0x0F0F_0F0F),
+                            (2, 0x3333_3333),
+                            (1, 0x5555_5555),
+                        ] {
+                            let s = self.s.m.i32(sh);
+                            let t = self.s.m.bin(c, Bin::Shl, x, s);
+                            let o = self.s.m.bin(c, Bin::Or, x, t);
+                            let m = self.s.m.i32(mask);
+                            x = self.s.m.bin(c, Bin::And, o, m);
+                        }
+                        let one = self.s.m.i32(1);
+                        let t = self.s.m.bin(c, Bin::Shl, x, one);
+                        self.s.m.bin(c, Bin::Or, x, t)
+                    };
+                    let r_lo = spread16(lo_in);
+                    let r_hi = spread16(hi_in);
+                    self.set(lo, Val::I32(r_lo));
+                    self.set(hi, Val::I32(r_hi));
+                    Ok(())
+                }
                 _ => Err(name),
             };
         }
@@ -5886,6 +5975,21 @@ impl<'a> Lower<'a> {
                 let w = self.s.m.bin(c, Bin::LShr, b, k16);
                 let w = self.s.m.bin(c, Bin::And, w, k127);
                 (self.bfe(a, b, w, name == "s_bfe_i32"), None)
+            }
+            "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
+                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                let (k16, low16, high16) = (self.s.m.i32(16), self.s.m.i32(0xFFFF), self.s.m.i32(0xFFFF_0000));
+                let lo = if name == "s_pack_hh_b32_b16" {
+                    self.s.m.bin(c, Bin::LShr, a, k16)
+                } else {
+                    self.s.m.bin(c, Bin::And, a, low16)
+                };
+                let hi = if name == "s_pack_ll_b32_b16" {
+                    self.s.m.bin(c, Bin::Shl, b, k16)
+                } else {
+                    self.s.m.bin(c, Bin::And, b, high16)
+                };
+                (self.s.m.bin(c, Bin::Or, lo, hi), None)
             }
             "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32" | "s_orn2_b32"
             | "s_nand_b32" | "s_nor_b32" | "s_xnor_b32" => {
@@ -6749,6 +6853,10 @@ impl<'a> Lower<'a> {
             }
             addr = self.s.m.bin(c, Bin::Add, addr, d);
         }
+        if let Some(value) = a.dynamic2 {
+            let d = self.i32_of(value)?;
+            addr = self.s.m.bin(c, Bin::Add, addr, d);
+        }
         for k in 0..count {
             let off = self.s.m.i32(4 * k);
             let at = self.s.m.bin(c, Bin::Add, addr, off);
@@ -7115,6 +7223,13 @@ impl<'a> Lower<'a> {
                     Some(v) => Some(self.i32_of(v)?),
                     None => None,
                 };
+                if let Some(v) = address.dynamic2 {
+                    let d = self.i32_of(v)?;
+                    x = Some(match x {
+                        Some(y) => self.s.m.bin(self.cur, Bin::Add, y, d),
+                        None => d,
+                    });
+                }
                 if let Some(bias) = self.root_bias(address.param) {
                     x = Some(match x {
                         Some(d) => self.s.m.bin(self.cur, Bin::Add, d, bias),
@@ -7645,8 +7760,10 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&load)
             .ok_or("an untracked descriptor load")?;
+        let from_memory = a.param == crate::resource::MEMORY;
         match self.x.native.layout.get(a.param).map(|p| p.root) {
             Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
+            _ if from_memory => {}
             _ => return Err("a descriptor outside the heaps"),
         }
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
@@ -7674,6 +7791,9 @@ impl<'a> Lower<'a> {
             .m
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
+        if from_memory {
+            at = self.less_heap_start(at, sampler);
+        }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         Ok(self.s.m.bin(c, Bin::LShr, at, shift))
     }
@@ -7685,8 +7805,10 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&load)
             .ok_or("an untracked descriptor load")?;
+        let from_memory = a.param == crate::resource::MEMORY;
         match self.x.native.layout.get(a.param).map(|p| p.root) {
             Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
+            _ if from_memory => {}
             _ => return Err("a descriptor outside the heaps"),
         }
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
@@ -7714,8 +7836,19 @@ impl<'a> Lower<'a> {
             let so = self.operand(li, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
+        if from_memory {
+            addr = self.less_heap_start(addr, sampler);
+        }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+    }
+
+    /// `addr` (a console address in a heap) less that heap's console start.
+    fn less_heap_start(&mut self, addr: V, sampler: bool) -> V {
+        use super::shader::{USER_SAMPLER_HEAP_START, USER_VIEW_HEAP_START};
+        let kind = if sampler { USER_SAMPLER_HEAP_START } else { USER_VIEW_HEAP_START };
+        let start = self.host_word(RootType::Other(kind), 0, 0);
+        self.s.m.bin(self.cur, Bin::Sub, addr, start)
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -8316,16 +8449,15 @@ impl<'a> Lower<'a> {
                 let both_inf = self.s.m.bin(c, Bin::And, n_inf, d_inf);
                 let both_zero = self.s.m.bin(c, Bin::And, n_zero, d_zero);
                 let invalid = self.s.m.bin(c, Bin::Or, both_inf, both_zero);
-                let make_inf = {
-                    let t = self.s.m.bin(c, Bin::Or, n_inf, d_zero);
-                    self.s.m.bin(c, Bin::Or, t, q_nan)
-                };
+                // Resolve zero and infinity operands before a NaN quotient.
+                let make_inf = self.s.m.bin(c, Bin::Or, n_inf, d_zero);
                 let make_zero = self.s.m.bin(c, Bin::Or, d_inf, n_zero);
                 let signed_q = self.s.m.bin(c, Bin::Or, sign, q_abs);
                 let signed_inf = self.s.m.bin(c, Bin::Or, sign, kinf);
                 let n_qnan = self.s.m.bin(c, Bin::Or, ni, kqnan_bit);
                 let d_qnan = self.s.m.bin(c, Bin::Or, di, kqnan_bit);
-                let r = self.s.m.select(c, make_zero, sign, signed_q);
+                let r = self.s.m.select(c, q_nan, signed_inf, signed_q);
+                let r = self.s.m.select(c, make_zero, sign, r);
                 let r = self.s.m.select(c, make_inf, signed_inf, r);
                 let r = self.s.m.select(c, invalid, kneg_qnan, r);
                 let r = self.s.m.select(c, d_nan, d_qnan, r);
@@ -8535,6 +8667,37 @@ impl<'a> Lower<'a> {
                 let hi = self.s.m.bin(c, Bin::Shl, hi, sh);
                 let r = self.s.m.bin(c, Bin::Or, lo, hi);
                 int(self, r)
+            }
+            "v_ldexp_f32" => {
+                // src0 * 2^src1 as three factors 2^e, each exponent in the
+                // normal range, so the products are exact until the result
+                // leaves it. Past |src1| = 375 every finite nonzero src0 has
+                // over- or underflowed, so src1 is clamped there; then
+                // e1 = floor(src1 * 21846 / 65536) (about a third) and the
+                // rest in two halves.
+                // shortcut: a result that turns denormal before the last
+                // factor is rounded twice where denormals are kept.
+                let (a, e) = (f(self, 0)?, s(self, 1)?);
+                let (lo, hi) = (self.s.m.i32((-375i32).cast_unsigned()), self.s.m.i32(375));
+                let below = self.s.m.cmp(c, pred::SLT, e, lo);
+                let e = self.s.m.select(c, below, lo, e);
+                let above = self.s.m.cmp(c, pred::SGT, e, hi);
+                let e = self.s.m.select(c, above, hi, e);
+                let (third, k16, one) = (self.s.m.i32(21846), self.s.m.i32(16), self.s.m.i32(1));
+                let t = self.s.m.bin(c, Bin::Mul, e, third);
+                let e1 = self.s.m.bin(c, Bin::AShr, t, k16);
+                let rest = self.s.m.bin(c, Bin::Sub, e, e1);
+                let e2 = self.s.m.bin(c, Bin::AShr, rest, one);
+                let e3 = self.s.m.bin(c, Bin::Sub, rest, e2);
+                let mut r = a;
+                for x in [e1, e2, e3] {
+                    let (bias, k23) = (self.s.m.i32(127), self.s.m.i32(23));
+                    let x = self.s.m.bin(c, Bin::Add, x, bias);
+                    let x = self.s.m.bin(c, Bin::Shl, x, k23);
+                    let p = self.as_float(x);
+                    r = self.s.m.bin(c, Bin::Mul, r, p);
+                }
+                float(self, r)
             }
             "v_cvt_f16_f32" if v.opsel == 0 => {
                 // Rounded to nearest even (the MODE default) into the low half.
@@ -9903,6 +10066,61 @@ impl<'a> Lower<'a> {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
                 self.mul_hi(a, b, name == "v_mul_hi_i32")
             }
+            "v_cvt_pk_u16_u32" | "v_cvt_pk_i16_i32" => {
+                // Each source saturated to 16 bits: src0 into the low half,
+                // src1 into the high one.
+                let unsigned = name == "v_cvt_pk_u16_u32";
+                let (a, b) = (s(self, 0)?, s(self, 1)?);
+                let mut halves = [a, b];
+                for x in &mut halves {
+                    *x = if unsigned {
+                        let max = k(self, 0xFFFF);
+                        let over = self.s.m.cmp(c, pred::IUGT, *x, max);
+                        self.s.m.select(c, over, max, *x)
+                    } else {
+                        let (lo, hi, m) = (k(self, 0xFFFF_8000), k(self, 0x7FFF), k(self, 0xFFFF));
+                        let below = self.s.m.cmp(c, pred::SLT, *x, lo);
+                        let t = self.s.m.select(c, below, lo, *x);
+                        let above = self.s.m.cmp(c, pred::SGT, t, hi);
+                        let t = self.s.m.select(c, above, hi, t);
+                        self.s.m.bin(c, Bin::And, t, m)
+                    };
+                }
+                let k16 = k(self, 16);
+                let hi = self.s.m.bin(c, Bin::Shl, halves[1], k16);
+                self.s.m.bin(c, Bin::Or, halves[0], hi)
+            }
+            "v_dot2_i32_i16" | "v_dot2_u32_u16" | "v_dot4_u32_u8" | "v_dot8_u32_u4" => {
+                // The products of the packed fields of src0 and src1, summed
+                // into src2, wrapping (clamp is refused with the other
+                // integer output modifiers).
+                let Fields::Valu(v) = &inst.fields else {
+                    unreachable!()
+                };
+                if v.opsel != 0 || v.neg_hi != 0 {
+                    return Err("dot product operand selects");
+                }
+                let (bits, signed) = match name {
+                    "v_dot2_i32_i16" => (16, true),
+                    "v_dot2_u32_u16" => (16, false),
+                    "v_dot4_u32_u8" => (8, false),
+                    _ => (4, false),
+                };
+                let (a, b) = (s(self, 0)?, s(self, 1)?);
+                let mut sum = s(self, 2)?;
+                let op = if signed { Bin::AShr } else { Bin::LShr };
+                for i in 0..32 / bits {
+                    // Field i to the top, then down again (extending it).
+                    let (up, down) = (k(self, 32 - bits * (i + 1)), k(self, 32 - bits));
+                    let x = self.s.m.bin(c, Bin::Shl, a, up);
+                    let x = self.s.m.bin(c, op, x, down);
+                    let y = self.s.m.bin(c, Bin::Shl, b, up);
+                    let y = self.s.m.bin(c, op, y, down);
+                    let p = self.s.m.bin(c, Bin::Mul, x, y);
+                    sum = self.s.m.bin(c, Bin::Add, sum, p);
+                }
+                sum
+            }
             "v_alignbit_b32" | "v_alignbyte_b32" => {
                 // The low dword of {a, b} >> shift.
                 let (a, b, sh) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
@@ -10909,12 +11127,11 @@ impl<'a> Lower<'a> {
             if name != "image_store" {
                 return Err("an image store to a mip level");
             }
-            // shortcut: stores are taken to write all four channels of a
-            // float format (the console converts by the view's format).
-            // One channel goes into a view the program also counts in.
+            // A store of some channels writes those channels (DXIL takes
+            // the channel mask); the others read nothing.
             let counter = *dmask == 1 && self.is_counter(src);
-            if *dmask != 0xF && !counter {
-                return Err("an image store of some channels");
+            if *dmask == 0 {
+                return Err("an image store of no channels");
             }
             let iu = self.s.m.undef(self.s.t.i32);
             let mut cs = vec![iu; 3];
@@ -10954,6 +11171,10 @@ impl<'a> Lower<'a> {
             }
             let mut vals = Vec::new();
             for k in 0..4u8 {
+                if *dmask >> k & 1 == 0 {
+                    vals.push(self.s.m.undef(self.s.t.f32));
+                    continue;
+                }
                 // d16: two f16 channels per VGPR, low half first.
                 let r = if *d16 { k / 2 } else { k };
                 let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
@@ -10975,7 +11196,7 @@ impl<'a> Lower<'a> {
             let mut args = vec![h];
             args.extend(cs);
             args.extend(vals);
-            args.push(self.s.m.i8(0xF));
+            args.push(self.s.m.i8(*dmask));
             let void = self.s.t.void;
             self.s.op(
                 self.cur,
@@ -11935,15 +12156,20 @@ impl<'a> Lower<'a> {
             }
             let mut args = Vec::new();
             let (op, name) = if typed {
-                // shortcut: typed stores are taken to write all four channels
-                // of a float format.
-                if count != 4 || *offen || *offset != 0 {
+                // One to three channels write the view's format with the
+                // remaining components filled with zero. Offsets stay refused.
+                if count == 0 || count > 4 || *offen || *offset != 0 {
                     return Err("a typed buffer store of some channels or at an offset");
                 }
                 args.push(self.handle(site, src, false, (10 | u, 0x409))?);
                 args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
+                let present = vals.len();
                 for x in vals {
                     args.push(self.as_float(x));
+                }
+                let zero = self.s.m.f32(0);
+                for _ in present..4 {
+                    args.push(zero);
                 }
                 (69, "bufferStore.f32")
             } else {
@@ -12972,6 +13198,34 @@ mod tests {
             user_data,
             slot,
         }
+    }
+
+    #[test]
+    fn lowers_two_computed_address_terms() {
+        let mut constants = root(RootType::Constants, 0, 0);
+        constants.sgprs = 9;
+        let table = root(RootType::Table, 9, 1);
+        let mut gap = root(RootType::Constants, 10, 2);
+        gap.sgprs = 4;
+        let index = root(RootType::Constants, 14, 3);
+        let mut offset = root(RootType::Constants, 15, 4);
+        offset.sgprs = 1;
+        // The table address is indexed by s15, and the load has a second
+        // computed offset in s8. Tracking and lowering must both accept it.
+        assert!(lower_with(
+            &[
+                0xBE82_0309, // s_mov_b32 s2, s9
+                0xBE83_0380, // s_mov_b32 s3, 0
+                0x8F08_850E, // s_lshl_b32 s8, s14, 5
+                0x8002_0F02, // s_add_u32 s2, s2, s15
+                0xF408_0001,
+                0x1000_0000, // s_load_dwordx4 s[0:3], s[2:3], s8
+                S_ENDPGM,
+            ],
+            vec![constants, table, gap, index, offset],
+            vec![],
+        )
+        .is_ok());
     }
 
     /// Lowers a one-thread compute program that copies four root constants

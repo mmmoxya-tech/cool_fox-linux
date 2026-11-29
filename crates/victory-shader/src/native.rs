@@ -501,14 +501,22 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     let granules = (u32_at(packet, PACKET_RSRC1)? & 0x3F) + 1;
     let vgprs = (granules * if wave64 { 4 } else { 8 }).min(256) as u16;
     let threads = |i: usize| u16_at(packet, PACKET_THREADS + 2 * i).map(u32::from);
-    let mut layout: Vec<RootParam> = Vec::new();
-    let mut used = Vec::new();
-    for e in meta
+    let records = meta
         .get(FSPX_RECORDS..)
         .unwrap_or(&[])
         .as_chunks::<FSPX_RECORD>()
-        .0
-    {
+        .0;
+    let user_sgprs = (u32_at(packet, PACKET_RSRC2)? >> 1) & 0x1f;
+    let starts: Vec<u8> = records
+        .iter()
+        .take_while(|e| e[0] != 0x43)
+        .filter(|e| e[0] == 0x41)
+        .filter(|e| RootType::from_raw(e[5].into()) != RootType::ImmediateSampler)
+        .map(|e| e[21])
+        .collect();
+    let mut layout: Vec<RootParam> = Vec::new();
+    let mut used = Vec::new();
+    for e in records {
         match e[0] {
             0x41 => {}
             0x42 => continue,
@@ -516,7 +524,7 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             _ => return Err(Malformed("unknown FSPX metadata record")),
         }
         let root = RootType::from_raw(e[5].into());
-        let u = UsedResource {
+        let mut u = UsedResource {
             kind: match e[4] {
                 0 => ResourceType::Srv,
                 1 => ResourceType::Sampler,
@@ -535,8 +543,21 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         let sgprs = match root {
             RootType::Table => 1,
             RootType::Descriptor => 2,
-            // The code holds its words; no user data.
             RootType::ImmediateSampler => 0,
+            RootType::Constants => {
+                let end = starts
+                    .iter()
+                    .map(|&s| u32::from(s))
+                    .filter(|&s| s > u32::from(u.user_data))
+                    .min()
+                    .unwrap_or(user_sgprs);
+                let dwords = end
+                    .checked_sub(u32::from(u.user_data))
+                    .filter(|&n| n > 0)
+                    .ok_or(Malformed("FSPX root constants past the user SGPRs"))?;
+                u.dwords = dwords as u8;
+                dwords
+            }
             _ => return Err(Malformed("an FSPX resource of an unknown root type")),
         };
         if sgprs > 0 && !layout.iter().any(|p| p.slot == u.slot) {

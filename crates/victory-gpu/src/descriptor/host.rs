@@ -1731,6 +1731,28 @@ impl HostHeap {
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
+        // Repeated fragmented scans can otherwise monopolize recording threads.
+        static FAILED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+        const WALKS: u64 = 8;
+        if enough {
+            let frame = crate::queue::presented();
+            let last = FAILED[0].load(std::sync::atomic::Ordering::Relaxed);
+            if last != frame
+                && FAILED[0]
+                    .compare_exchange(
+                        last,
+                        frame,
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                FAILED[1].store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+            if FAILED[1].load(std::sync::atomic::Ordering::Relaxed) >= WALKS {
+                return None;
+            }
+        }
         // Search from `next` on, then from the start (extending past cursor by
         // n - 1 so contiguous runs crossing the cursor are not missed).
         let cursor = *next as usize;
@@ -1755,6 +1777,7 @@ impl HostHeap {
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
+                FAILED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
@@ -4328,7 +4351,7 @@ fn make_twinned(
             Some(None)
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words);
+            let desc = crate::sampler::console_for_device(words, &device);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)

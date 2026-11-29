@@ -292,7 +292,10 @@ impl Layout {
             && d.samples.is_power_of_two()
             && d.samples <= 8
             && (d.samples == 1
-                || (d.dimension == Dimension::Tex2d && d.mips == 1 && d.swizzle != Swizzle::LINEAR))
+                || (d.block == 1
+                    && d.dimension == Dimension::Tex2d
+                    && d.mips == 1
+                    && d.swizzle != Swizzle::LINEAR))
             && (d.dimension != Dimension::Tex1d || d.height == 1)
             && (d.dimension != Dimension::Tex3d
                 || matches!(d.swizzle.0, 0 | 5 | 9 | 17 | 21 | 24..=27));
@@ -946,6 +949,26 @@ mod tests {
             samples: 1,
             swizzle,
         }
+    }
+
+    #[test]
+    fn block_compressed_layouts_reject_multisampling() {
+        let bc = Desc {
+            block: 4,
+            element_bytes: 8,
+            samples: 4,
+            swizzle: Swizzle::SW_64KB_R_X,
+            ..desc(4, 4, 1, 8, Swizzle::SW_4KB_S)
+        };
+        assert_eq!(Layout::new(&bc), Err(Error::Invalid));
+        assert!(Layout::new(&Desc { samples: 1, ..bc }).is_ok());
+
+        let color = Desc {
+            samples: 4,
+            swizzle: Swizzle::SW_64KB_R_X,
+            ..desc(4, 4, 1, 4, Swizzle::SW_4KB_S)
+        };
+        assert!(Layout::new(&color).is_ok());
     }
 
     #[test]
